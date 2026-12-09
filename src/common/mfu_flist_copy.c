@@ -150,6 +150,15 @@ static void mkdir_progress_fn(const uint64_t* vals, int count, int complete, int
 static mfu_copy_file_cache_t mfu_copy_src_cache;
 static mfu_copy_file_cache_t mfu_copy_dst_cache;
 
+/* mfu_copy_files fsyncs a destination file before it switches to the next
+ * one once this rank wrote at least this many bytes of it through the cached
+ * descriptor (a "run"): there the fsync costs little next to the writes,
+ * and a large run is where background write-back -- whose errors only fsync
+ * reports on file systems that do not flush at close -- happens. Smaller
+ * runs are closed without fsync (an fsync per small file is many times
+ * slower); the last file of the rank is always fsynced. */
+#define MFU_COPY_SYNC_RUN_BYTES (64ULL * 1024ULL * 1024ULL)
+
 /* open and cache a file.
  * Returns 0 on success; -1 otherwise */
 static int mfu_copy_open_file(
@@ -271,15 +280,25 @@ static int mfu_copy_fsync_unsupported(int err)
  *
  * For a file open for write this is where deferred write errors show up:
  * file systems that write back asynchronously may accept every write() and
- * report ENOSPC, EDQUOT or EIO only at fsync() or close() -- NFS flushes
- * dirty data at close and returns the write-back error there. Both calls
- * are checked and logged, and a caller that wrote data through the cache
- * must count -1 as a failed copy of that file.
+ * report ENOSPC, EDQUOT or EIO only at fsync() or close(). Both calls are
+ * checked and logged, and a caller that wrote data through the cache must
+ * count -1 as a failed copy of that file.
+ *
+ * What close reports depends on the file system. The Linux NFS client
+ * flushes at close and returns any write-back error of the file that nobody
+ * has been told about yet (errseq: an error is sampled as 0 until an fsync,
+ * or a write() failing with ENOSPC/EDQUOT/EFBIG, reports it), including one
+ * from background write-back long before the close -- except under an NFSv4
+ * write delegation whose space limit lets close skip the flush (the server
+ * decides; Linux knfsd sends 0, so close flushes). Lustre returns earlier
+ * async write errors at close. Local disks, the CephFS kernel client and
+ * others do not flush at close: there only fsync reports the error.
  *
  * sync_data asks for an fsync before the close (POSIX write caches only).
  * An fsync per file costs a synchronous round trip on every file (local
- * disk: 5000 small files 0.5 s -> 46 s), so callers that close the cache
- * on every file switch pass 0 and keep the one fsync of the last file.
+ * disk: 5000 small files 0.5 s -> 46 s), so mfu_copy_files asks for it at a
+ * file switch only after a large run (MFU_COPY_SYNC_RUN_BYTES) and always
+ * for the last file.
  *
  * fsync is called once (retried only on EINTR) and close exactly once,
  * instead of through mfu_fsync / mfu_close, which retry on EIO: once fsync
@@ -2203,6 +2222,66 @@ static int mfu_copy_file(
     return ret;
 }
 
+/* truncate a destination file whose data was lost at fsync or close to
+ * 0 bytes, returns 0 on success and -1 with errno on error.
+ *
+ * This runs long after the file was written (after this rank's other
+ * chunks, a barrier and two reductions, on the rank that owns the file),
+ * and dsync may run as root in a destination other users can write to.
+ * So a POSIX destination is not truncated by path, which would follow a
+ * symlink put in its place meanwhile and cut whatever file it points to:
+ * it must still be a regular file (lstat), is opened with O_NOFOLLOW (and
+ * O_NONBLOCK, so a FIFO swapped in cannot block the open), and must be the
+ * same regular file once open (fstat) before ftruncate. A symlink fails
+ * with ELOOP, any other non-regular or swapped file with EINVAL. Only the
+ * last path component is checked, like the open of the copy itself. */
+static int mfu_copy_truncate_failed_dest(const char* dest, mfu_file_t* mfu_file)
+{
+    if (mfu_file->type != POSIX) {
+        return mfu_file_truncate(dest, 0, mfu_file);
+    }
+
+    struct stat lst;
+    if (lstat(dest, &lst) != 0) {
+        return -1;
+    }
+    if (S_ISLNK(lst.st_mode)) {
+        errno = ELOOP;
+        return -1;
+    }
+    if (! S_ISREG(lst.st_mode)) {
+        errno = EINVAL;
+        return -1;
+    }
+
+    int fd = open(dest, O_WRONLY | O_NOFOLLOW | O_NONBLOCK | O_NOCTTY | O_CLOEXEC);
+    if (fd < 0) {
+        return -1;
+    }
+
+    int rc = 0;
+    int err = 0;
+    struct stat st;
+    if (fstat(fd, &st) != 0) {
+        err = errno;
+        rc = -1;
+    } else if (! S_ISREG(st.st_mode) || st.st_dev != lst.st_dev || st.st_ino != lst.st_ino) {
+        err = EINVAL;
+        rc = -1;
+    } else if (ftruncate(fd, 0) != 0) {
+        err = errno;
+        rc = -1;
+    }
+
+    /* nothing written through this descriptor, its close has no data to lose */
+    close(fd);
+
+    if (rc != 0) {
+        errno = err;
+    }
+    return rc;
+}
+
 /* slices files in list at boundaries of chunk size, evenly distributes
  * chunks, and copies data from source to destination file,
  * returns 0 on success and -1 on error */
@@ -2270,18 +2349,18 @@ static int mfu_copy_files(
      * to be used as input to logical OR to determine state of entire file */
     int* vals = (int*) MFU_MALLOC(list_count * sizeof(int));
 
-    /* Write-back errors (ENOSPC, EDQUOT, EIO on NFS and the like) may only
-     * be reported by the close (or the fsync of the last file) in
-     * mfu_copy_close_file, after every write() of the file succeeded.
-     * The destination descriptor is cached across consecutive chunks of
-     * the same file, so such an error belongs to a "run": the chunks this
-     * rank wrote through one open descriptor. Record the run of each chunk
-     * (0 = none, nothing written) and which runs failed at close, then
-     * fail every chunk of a failed run. */
+    /* Write-back errors (ENOSPC, EDQUOT, EIO) may only be reported by the
+     * fsync or close in mfu_copy_close_file, after every write() of the
+     * file succeeded. The destination descriptor is cached across
+     * consecutive chunks of the same file, so such an error belongs to a
+     * "run": the chunks this rank wrote through one open descriptor.
+     * Record the run of each chunk (0 = none, nothing written) and which
+     * runs failed at close, then fail every chunk of a failed run. */
     uint64_t* chunk_run = (uint64_t*) MFU_MALLOC(list_count * sizeof(uint64_t));
     int* run_failed = (int*) MFU_MALLOC((list_count + 1) * sizeof(int));
     uint64_t run_count = 0; /* last run id handed out */
     uint64_t cur_run   = 0; /* run of the descriptor in the dst cache, 0 if none */
+    uint64_t run_bytes = 0; /* bytes of the chunks in the current run */
     uint64_t i;
     for (i = 0; i <= list_count; i++) {
         run_failed[i] = 0;
@@ -2308,9 +2387,11 @@ static int mfu_copy_files(
 
         /* switching to another destination file ends the current run:
          * close it here with the checked close rather than leave it to the
-         * unchecked close in mfu_copy_open_file (no fsync, like that close) */
+         * unchecked close in mfu_copy_open_file, with an fsync after a
+         * large run only (see MFU_COPY_SYNC_RUN_BYTES) */
         if (mfu_copy_dst_cache.name != NULL && strcmp(mfu_copy_dst_cache.name, dest) != 0) {
-            if (mfu_copy_close_file(&mfu_copy_dst_cache, mfu_dst_file, 0) != 0) {
+            int sync_run = (run_bytes >= MFU_COPY_SYNC_RUN_BYTES);
+            if (mfu_copy_close_file(&mfu_copy_dst_cache, mfu_dst_file, sync_run) != 0) {
                 run_failed[cur_run] = 1;
             }
             cur_run = 0;
@@ -2320,8 +2401,10 @@ static int mfu_copy_files(
         if (mfu_copy_dst_cache.name == NULL) {
             run_count++;
             cur_run = run_count;
+            run_bytes = 0;
         }
         chunk_run[i] = cur_run;
+        run_bytes += (uint64_t)p->length;
 
         /* copy portion of file corresponding to this chunk,
          * and record whether copy operation succeeded */
@@ -2397,9 +2480,9 @@ static int mfu_copy_files(
                     /* data lost at fsync or close: cut the file to 0 bytes so
                      * its size differs from the source and the next sync
                      * copies it again (files that failed otherwise are left
-                     * as they are, like upstream) */
+                     * as they are, like upstream); never through a symlink */
                     if (deferred_results[i] != 0) {
-                        if (mfu_file_truncate(dest, 0, mfu_dst_file) != 0) {
+                        if (mfu_copy_truncate_failed_dest(dest, mfu_dst_file) != 0) {
                             int trunc_err = errno;
                             MFU_LOG(MFU_LOG_ERR, "Failed to truncate destination file: %s (errno=%d %s)",
                                 dest, trunc_err, strerror(trunc_err));

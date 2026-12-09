@@ -16,6 +16,11 @@
  *                                           (Linux reports a write-back error once; a retry passes)
  *   SHIM_WB_CLOSE=ENOSPC|EDQUOT|EIO         close() really closes the descriptor, then reports -1
  *   SHIM_WB_RANK=N                          only in MPI rank N (OMPI_COMM_WORLD_RANK); default all
+ *   SHIM_WB_SWAP=<victim>                   after an injected close failure, replace the file with a
+ *                                           symlink to <victim> (someone who can write the destination
+ *                                           racing the truncation of the failed file)
+ *   SHIM_WB_TRACE=1                         print "shim-wb: fsync-call `<path>'" for every fsync() of a
+ *                                           matching descriptor, injected or not
  * Each injected failure prints "shim-wb: <fsync|close> `<path>' -> errno N" to stderr. */
 
 #define SHIM_MAXFD 65536
@@ -80,6 +85,10 @@ int fsync(int fd)
     }
     int err = shim_errno("SHIM_WB_FSYNC");
     char target[4096];
+    const char* trace = getenv("SHIM_WB_TRACE");
+    if (trace != NULL && *trace != '\0' && shim_match(fd, target, sizeof(target))) {
+        fprintf(stderr, "shim-wb: fsync-call `%s'\n", target);
+    }
     if (err != 0 && fd >= 0 && fd < SHIM_MAXFD && ! fsync_failed[fd] && shim_match(fd, target, sizeof(target))) {
         fsync_failed[fd] = 1;
         fprintf(stderr, "shim-wb: fsync `%s' -> errno %d\n", target, err);
@@ -104,6 +113,12 @@ int close(int fd)
     int rc = real(fd);
     if (inject && rc == 0) {
         fprintf(stderr, "shim-wb: close `%s' -> errno %d\n", target, err);
+        const char* victim = getenv("SHIM_WB_SWAP");
+        if (victim != NULL && *victim != '\0') {
+            if (unlink(target) == 0 && symlink(victim, target) == 0) {
+                fprintf(stderr, "shim-wb: swapped `%s' -> symlink to `%s'\n", target, victim);
+            }
+        }
         errno = err;
         return -1;
     }

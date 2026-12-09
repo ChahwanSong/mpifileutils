@@ -1,6 +1,6 @@
 # nsync / dsync regression harness
 
-Local tests for the nsync and dsync changes on this branch (125 checks pass at the default REPS=5, 93 at
+Local tests for the nsync and dsync changes on this branch (128 checks pass at the default REPS=5, 96 at
 REPS=1). They run in a development container with the same toolchain as the DMS job image's build stage. No
 CMakeLists.txt here: the build does not pick this directory up.
 
@@ -21,7 +21,7 @@ note at the end).
 ## Run
 
 ```sh
-docker exec -e REPS=3 mfu-dev bash /work/tests/run.sh           # all cases (T01-T45); REPS repeats the racy ones
+docker exec -e REPS=3 mfu-dev bash /work/tests/run.sh           # all cases (T01-T47); REPS repeats the racy ones
 docker exec mfu-dev bash /work/tests/run.sh T23 T24             # by prefix
 docker exec -e SIZES="20000 40000" mfu-dev bash /work/tests/scale.sh   # small-file copy time
 docker exec mfu-dev bash /work/tests/perf2.sh                   # unchanged resync + type-change pre-pass cost
@@ -30,9 +30,11 @@ docker run --rm --tmpfs /mnt/small:rw,size=4m -v "$PWD/test/nsync":/work/tests:r
 ```
 
 T33 nearly fills /dev/shm (needs `--shm-size 1g`). T34 compiles `shim-enospc.c` (ENOSPC injected into
-mkdirat) inside the container. T44-T45 compile `shim-writeback.c`: fsync()/close() of destination files under
-`$SHIM_WB_PREFIX` fail with a chosen errno (write-back errors as NFS reports them), optionally in one MPI rank
-only. Case comments in run.sh are in Korean.
+mkdirat) inside the container. T44-T47 compile `shim-writeback.c`: fsync()/close() of destination files under
+`$SHIM_WB_PREFIX` fail with a chosen errno (write-back errors reported late), optionally in one MPI rank
+only; it can also trace every fsync (T46: small files get one per rank) and swap the failed file for a
+symlink after the close (T47: the truncation must not follow it). T46 writes two 65 MiB files. Case comments
+in run.sh are in Korean.
 
 Note: nsync.c defines `_GNU_SOURCE` itself (the build is `-std=gnu99` only); `--direct` is accepted and
 ignored, `--open-noatime` reads source files O_NOATIME (retried without it on EPERM).

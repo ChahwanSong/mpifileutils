@@ -19,12 +19,21 @@ dsync is similar to :manpage:`rsync(1)` archive mode for creating and
 then maintaining an identical copy of a source directory tree.
 
 A write error that the file system reports only when a destination file is
-closed (or at the fsync of the last file a process writes) -- NFS reports
-ENOSPC, EDQUOT or EIO for buffered writes this way -- fails the copy of that
-file like any other write error: ``Failed to close output file`` (or ``Failed
-to fsync output file``), ``Failed to copy``, and a non-zero exit code. The
-destination file is then truncated to 0 bytes so that the next dsync copies it
-again instead of taking it for an identical copy.
+closed or synced (ENOSPC, EDQUOT or EIO for data that write() accepted) fails
+the copy of that file like any other write error: ``Failed to close output
+file`` (or ``Failed to fsync output file``), ``Failed to copy``, and a non-zero
+exit code. The destination file is then truncated to 0 bytes so that the next
+dsync copies it again instead of taking it for an identical copy; a file that
+was replaced by a symlink meanwhile is not truncated (``Failed to truncate
+destination file``).
+
+Every destination file is closed with its result checked, but only the last
+file each process writes, and any file of which it wrote 64 MiB or more, is
+fsynced first (an fsync per small file is many times slower). The Linux NFS
+client reports write-back errors at close (unless an NFSv4 write delegation
+lets close skip the flush); local disks and the CephFS kernel client report
+them only at fsync, so there an asynchronous write error in a smaller file
+that is not the last one of its process is not detected.
 
 OPTIONS
 -------

@@ -183,12 +183,27 @@ range를 source 내용으로 overwrite한다.
 주의: `--contents` 일반 실행에서는 같은 크기의 파일 내용 차이가 compare phase에서 이미 overwrite될
 수 있다. 따라서 모든 data write가 execute phase의 `mfu_flist_copy()`에서만 발생하는 구조는 아니다.
 
-쓰기 오류가 close(또는 rank가 마지막으로 쓴 파일의 fsync)에서야 보고되는 경우 — NFS의 write-behind가
-ENOSPC·EDQUOT·EIO를 이렇게 알린다 — 도 그 파일의 복사 실패다: `Failed to close output file`(또는
-`Failed to fsync output file`) + `Failed to copy` + rc 1. 그 destination 파일은 0 byte로 잘라 다음
-dsync가 다시 복사하게 한다(메타 단계가 source mtime을 찍으므로 그대로 두면 크기·mtime이 같아 보여
-다시 복사하지 않는다). 파일마다 fsync하지는 않는다(작은 파일이 수십 배 느려진다) — close에서 쓰기 오류를
-알리지 않는 파일시스템의 비동기 EIO는 rank마다 마지막 파일 말고는 잡지 못한다.
+쓰기 오류가 close나 fsync에서야 보고되는 경우(write()는 다 받아들인 데이터의 write-back 실패 —
+ENOSPC·EDQUOT·EIO)도 그 파일의 복사 실패다: `Failed to close output file`(또는 `Failed to fsync output
+file`) + `Failed to copy` + rc 1. 그 destination 파일은 0 byte로 잘라 다음 dsync가 다시 복사하게 한다(메타
+단계가 source mtime을 찍으므로 그대로 두면 크기·mtime이 같아 보여 다시 복사하지 않는다). 자르기는 경로를
+따라가지 않는다 — 그 사이 symlink로 바뀌었으면(목적지에 쓸 수 있는 누군가) 자르지 않고 `Failed to
+truncate destination file: … (errno=40 …)`를 낸다.
+
+close는 모든 파일에서 확인하지만 fsync는 rank마다 마지막 파일과 64 MiB 이상 쓴 run(한 rank가 한 descriptor로
+연달아 쓴 chunk들)에서만 한다 — 작은 파일마다 fsync하면 수십 배 느려진다(로컬 디스크 5000×4 KiB: 0.5 s →
+46 s). close가 무엇을 알리는지는 파일시스템마다 다르다:
+
+- Linux NFS 클라이언트는 close에서 flush하고, 아직 누구에게도 알리지 않은 그 파일의 write-back 오류를
+  돌려준다(errseq — fsync나 ENOSPC/EDQUOT/EFBIG로 실패한 write()가 알리기 전까지는 남아 있다). close 훨씬
+  전 background write-back의 오류도 포함된다.
+- 예외: NFSv4 쓰기 위임(write delegation)의 공간 한도가 close의 flush를 건너뛰게 하면 close는 write-back을
+  시작만 하고 오류를 알리지 않는다(서버가 정한다 — Linux knfsd는 0을 보내 close가 flush한다).
+- Lustre는 이전의 비동기 쓰기 오류를 close에서 돌려준다.
+- 로컬 디스크·CephFS 커널 클라이언트 등은 close에서 flush하지 않는다 — fsync만 오류를 알린다.
+
+그래서 close가 알리지 않는 경우의 비동기 오류는 rank의 마지막 파일이 아니고 64 MiB 미만인 run에서는
+잡지 못한다(upstream과 같은 비용·같은 한계).
 
 ## 7) `--contents`와 chunk 병렬성
 

@@ -395,8 +395,8 @@ fi
 
 # ---------- dsync: close·fsync 가 늦게 알린 쓰기 오류(NFS write-behind 의 ENOSPC·EDQUOT·EIO)는 그 파일의 실패 ----------
 # shim-writeback.c: $SHIM_WB_PREFIX 로 시작하는 쓰기용 일반 파일 fd 의 fsync(fd 당 한 번)·close(실제로 닫은 뒤) 가 지정 errno 로
-# 실패하고 stderr 에 "shim-wb: <op> `<path>'" 를 남긴다. close 는 파일마다(캐시 교체·마지막), fsync 는 rank 마다 마지막 파일만
-# (파일마다 fsync 하면 작은 파일이 수십 배 느려진다 — upstream 과 같은 비용).
+# 실패하고 stderr 에 "shim-wb: <op> `<path>'" 를 남긴다. close 는 파일마다(캐시 교체·마지막), fsync 는 rank 마다 마지막 파일과
+# 64 MiB 이상 쓴 run 만(작은 파일마다 fsync 하면 수십 배 느려진다 — 작은 파일은 upstream 과 같은 비용, T46).
 # 기대: rc 1, 주입된 파일마다 "Failed to <fsync|close> output file `<dst>' (errno=N" + "Failed to copy" + WARN "Truncated ... 0 bytes"
 # 로 0 바이트, 나머지는 그대로; 다음 동기화(shim 없이)가 다시 복사해 소스와 같아진다. 수정 전(7a3189c)은 rc 0·오류 없음·원래
 # 크기 — 메타 단계가 소스 mtime 을 찍으므로 다음 실행도 크기·mtime 이 같아 다시 복사하지 않는다(조용한 영구 손상).
@@ -462,6 +462,50 @@ if want T45; then wb_build
        && [ $RC = 0 ] && cmp -s $B/src/big $B/dst/big; then ok "T45-multirank-$what-rank$rk"
     else ko "T45-multirank-$what-rank$rk" "rc1=$rc1 size=$sz small=$small_ok rc2=$RC"; grep -E "ERROR|Truncated|shim-wb" $L | head -6 | sed 's/^/      | /'; fi
   done
+fi
+
+# ---------- dsync: 큰 run 은 파일을 바꿀 때도 fsync — close 가 flush 하지 않는 FS 의 늦은 오류를 잡는다 ----------
+# close 에서 쓰기 오류를 알리지 않는 FS(로컬 디스크, CephFS 커널 클라이언트, 공간 한도가 0 이 아닌 NFSv4 쓰기 위임)는 fsync 만
+# 오류를 알린다. rank 의 마지막 파일이 아니어도 64 MiB(MFU_COPY_SYNC_RUN_BYTES) 이상 쓴 run 은 파일을 바꿀 때 fsync 한다.
+# 한 rank 에 65 MiB 파일 둘 + 작은 파일 둘: 큰 파일 둘 다 fsync EIO → 둘 다 실패·0 바이트(적어도 하나는 rank 의 마지막이 아니다 —
+# 4c4e419 는 교체 close 에 fsync 가 없어 마지막 파일 하나만 잡았다), 작은 파일은 그대로. 가드: 작은 파일만이면 fsync 는 rank 마다
+# 마지막 파일 한 번뿐(파일마다 fsync 하지 않는다 — 수정 전에도 통과한다).
+if want T46; then wb_build
+  B=$(fresh T46-bigrun); mkdir -p $B/src; for f in big1 big2; do head -c 68157440 /dev/urandom > $B/src/$f; done
+  for f in s1 s2; do head -c 100000 /dev/urandom > $B/src/$f; done
+  ds_wb 1 SHIM_WB_PREFIX=$B/dst/big SHIM_WB_FSYNC=EIO -- $B/src $B/dst; rc1=$RC; L=$W/T46-bigrun.log; cp $LOG $L; bad=""
+  for f in big1 big2; do
+    grep -q "^shim-wb: fsync \`$B/dst/$f' -> errno 5$" $L || bad="$bad $f:not-fsynced"
+    grep -q "ERROR: Failed to fsync output file \`$B/dst/$f' (errno=5 " $L || bad="$bad $f:no-fsync-line"
+    grep -q "ERROR: Failed to copy \`$B/src/$f' to \`$B/dst/$f'" $L || bad="$bad $f:no-copy-line"
+    grep -q "Truncated \`$B/dst/$f' to 0 bytes after a failed write-back" $L || bad="$bad $f:no-truncated-line"
+    [ "$(stat -c %s $B/dst/$f)" = 0 ] || bad="$bad $f:size=$(stat -c %s $B/dst/$f)"
+  done
+  allsame $B/src $B/dst s1 s2 || bad="$bad small-differs"
+  ds 1 $B/src $B/dst
+  [ $rc1 = 1 ] && [ -z "$bad" ] && [ "$(grep -c 'ERROR: Failed to copy' $L)" = 2 ] && [ $RC = 0 ] && allsame $B/src $B/dst big1 big2 s1 s2 \
+    && ok T46-large-run-fsynced-at-switch || { ko T46-large-run-fsynced-at-switch "rc1=$rc1 bad=[$bad ] rc2=$RC"; grep -E "ERROR|Truncated|shim-wb" $L | head -6 | sed 's/^/      | /'; }
+  rm -rf $B
+  B=$(fresh T46-small); mkdir -p $B/src; for i in $(seq -w 1 30); do head -c 4096 /dev/urandom > $B/src/f$i; done
+  ds_wb 2 SHIM_WB_PREFIX=$B/dst/ SHIM_WB_TRACE=1 -- $B/src $B/dst; n=$(grep -c "^shim-wb: fsync-call" $LOG)
+  [ $RC = 0 ] && [ "$n" = 2 ] && [ "$(treesum $B/src)" = "$(treesum $B/dst)" ] && ok T46-small-runs-one-fsync-per-rank \
+    || { ko T46-small-runs-one-fsync-per-rank "rc=$RC fsync-calls=$n"; grep -E "ERROR|shim-wb" $LOG | head -4 | sed 's/^/      | /'; }
+fi
+
+# ---------- dsync: 실패한 파일을 0 바이트로 자를 때 그 사이에 바뀐 symlink 를 따라가지 않는다 ----------
+# 자르기는 그 파일의 close 직후가 아니라 rank 의 나머지 chunk·barrier·lor 뒤에 주인 rank 가 한다. 그 사이 목적지에 쓸 수 있는 누군가
+# 가 그 파일을 다른 파일로의 symlink 로 바꿔 두면, 경로 truncate(4c4e419)는 root 로 그 대상을 0 바이트로 자른다. shim 이 close
+# 실패를 알린 직후 dst/f 를 victim 으로의 symlink 로 바꾼다. 기대: rc 1, "Failed to truncate destination file: <dst/f> (errno=40"
+# (ELOOP), "Truncated" 없음, victim 내용 그대로. 다음 동기화(shim 없이)는 symlink 를 지우고 다시 복사한다.
+if want T47; then wb_build
+  B=$(fresh T47-swap); mkdir -p $B/src; head -c 300000 /dev/urandom > $B/src/f; head -c 300000 /dev/urandom > $B/victim; cp $B/victim $B/victim.orig
+  ds_wb 1 SHIM_WB_PREFIX=$B/dst/f SHIM_WB_CLOSE=ENOSPC SHIM_WB_SWAP=$B/victim -- $B/src $B/dst; rc1=$RC; L=$W/T47-swap.log; cp $LOG $L
+  vic1=same; cmp -s $B/victim $B/victim.orig || vic1="cut(size=$(stat -c %s $B/victim))"
+  ds 1 $B/src $B/dst; vic2=same; cmp -s $B/victim $B/victim.orig || vic2=differs
+  if [ $rc1 = 1 ] && grep -q "^shim-wb: swapped \`$B/dst/f'" $L && grep -q "ERROR: Failed to close output file \`$B/dst/f' (errno=28 " $L \
+     && grep -q "ERROR: Failed to copy \`$B/src/f' to \`$B/dst/f'" $L && grep -q "ERROR: Failed to truncate destination file: $B/dst/f (errno=40 " $L \
+     && ! grep -q "Truncated \`$B/dst/f'" $L && [ $vic1 = same ] && [ $RC = 0 ] && [ ! -L $B/dst/f ] && cmp -s $B/src/f $B/dst/f && [ $vic2 = same ]; then ok T47-truncate-does-not-follow-symlink
+  else ko T47-truncate-does-not-follow-symlink "rc1=$rc1 victim=$vic1 rc2=$RC dst=$(stat -c %F $B/dst/f 2>&1) victim2=$vic2"; grep -E "ERROR|Truncated|shim-wb" $L | head -6 | sed 's/^/      | /'; fi
 fi
 
 echo "==== PASS=$PASS FAIL=$FAIL ${FAILED[*]}"
