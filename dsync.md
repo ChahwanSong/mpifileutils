@@ -183,6 +183,13 @@ range를 source 내용으로 overwrite한다.
 주의: `--contents` 일반 실행에서는 같은 크기의 파일 내용 차이가 compare phase에서 이미 overwrite될
 수 있다. 따라서 모든 data write가 execute phase의 `mfu_flist_copy()`에서만 발생하는 구조는 아니다.
 
+쓰기 오류가 close(또는 rank가 마지막으로 쓴 파일의 fsync)에서야 보고되는 경우 — NFS의 write-behind가
+ENOSPC·EDQUOT·EIO를 이렇게 알린다 — 도 그 파일의 복사 실패다: `Failed to close output file`(또는
+`Failed to fsync output file`) + `Failed to copy` + rc 1. 그 destination 파일은 0 byte로 잘라 다음
+dsync가 다시 복사하게 한다(메타 단계가 source mtime을 찍으므로 그대로 두면 크기·mtime이 같아 보여
+다시 복사하지 않는다). 파일마다 fsync하지는 않는다(작은 파일이 수십 배 느려진다) — close에서 쓰기 오류를
+알리지 않는 파일시스템의 비동기 EIO는 rank마다 마지막 파일 말고는 잡지 못한다.
+
 ## 7) `--contents`와 chunk 병렬성
 
 `--contents`를 사용하면 regular file 내용을 직접 비교한다.
@@ -338,6 +345,8 @@ mpirun -np 64 dsync --sparse /path/to/src /path/to/dst
 - `--link-dest`는 같은 filesystem hardlink 조건에 의존
 - DAOS 경로는 POSIX 경로와 지원 옵션이 다름
 - split-mount 환경은 지원 대상이 아니며, 그 경우 `nsync`가 필요
+- `--contents` 일반 실행의 비교 중 overwrite(`mfu_compare_contents`)는 close 결과를 보지 않고 fsync도 하지
+  않는다 — 그 경로의 늦은 쓰기 오류는 아직 버려진다(copy 경로만 고쳤다)
 
 ## 14) `--chown` / `--chmod` (destination 소유권·권한 override)
 

@@ -18,6 +18,14 @@ content, ownership, timestamps, and permissions.
 dsync is similar to :manpage:`rsync(1)` archive mode for creating and
 then maintaining an identical copy of a source directory tree.
 
+A write error that the file system reports only when a destination file is
+closed (or at the fsync of the last file a process writes) -- NFS reports
+ENOSPC, EDQUOT or EIO for buffered writes this way -- fails the copy of that
+file like any other write error: ``Failed to close output file`` (or ``Failed
+to fsync output file``), ``Failed to copy``, and a non-zero exit code. The
+destination file is then truncated to 0 bytes so that the next dsync copies it
+again instead of taking it for an identical copy.
+
 OPTIONS
 -------
 

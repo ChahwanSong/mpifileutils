@@ -169,7 +169,10 @@ static int mfu_copy_open_file(
             return 0;
         } else {
             /* the file we're trying to open is different,
-             * close the old file and delete the name */
+             * close the old file and delete the name -- unchecked and without
+             * fsync, so a caller that writes data must close a write cache
+             * with mfu_copy_close_file before it switches files and count a
+             * failure there against the old file (mfu_copy_files does) */
             mfu_file_close(name, mfu_file);
             mfu_free(&cache->name);
         }
@@ -248,10 +251,46 @@ static int mfu_copy_open_file(
     return 0;
 }
 
-/* close a file that opened with mfu_copy_open_file */
+/* fsync failed with an errno that says the descriptor cannot be synced
+ * (not supported by the file or file system), which says nothing about the data */
+static int mfu_copy_fsync_unsupported(int err)
+{
+    if (err == EINVAL || err == EOPNOTSUPP) {
+        return 1;
+    }
+#if defined(ENOTSUP) && ENOTSUP != EOPNOTSUPP
+    if (err == ENOTSUP) {
+        return 1;
+    }
+#endif
+    return 0;
+}
+
+/* close a file that opened with mfu_copy_open_file,
+ * returns 0 on success and -1 on error (errno of the first failure).
+ *
+ * For a file open for write this is where deferred write errors show up:
+ * file systems that write back asynchronously may accept every write() and
+ * report ENOSPC, EDQUOT or EIO only at fsync() or close() -- NFS flushes
+ * dirty data at close and returns the write-back error there. Both calls
+ * are checked and logged, and a caller that wrote data through the cache
+ * must count -1 as a failed copy of that file.
+ *
+ * sync_data asks for an fsync before the close (POSIX write caches only).
+ * An fsync per file costs a synchronous round trip on every file (local
+ * disk: 5000 small files 0.5 s -> 46 s), so callers that close the cache
+ * on every file switch pass 0 and keep the one fsync of the last file.
+ *
+ * fsync is called once (retried only on EINTR) and close exactly once,
+ * instead of through mfu_fsync / mfu_close, which retry on EIO: once fsync
+ * has reported a write-back error, Linux considers it reported and a second
+ * fsync on the descriptor returns 0 -- the error would be lost -- and close
+ * releases the descriptor even when it fails, so a retried close only gets
+ * EBADF (or closes a descriptor some other thread just opened). */
 static int mfu_copy_close_file(
     mfu_copy_file_cache_t* cache,
-    mfu_file_t* mfu_file)
+    mfu_file_t* mfu_file,
+    int sync_data)
 {
     int rc = 0;
 
@@ -259,15 +298,60 @@ static int mfu_copy_close_file(
     char* name = cache->name;
     if (name != NULL) {
         int fd = cache->fd;
-        /* if open for write, fsync */
         int read_flag = cache->read;
         if (! read_flag && mfu_file->type == POSIX) {
-            rc = mfu_fsync(name, fd);
-        }
+            /* errno of the first failure */
+            int err = 0;
 
-        /* close the file and delete the name string */
-        rc = mfu_file_close(name, mfu_file);
-        mfu_free(&cache->name);
+            /* if open for write, fsync */
+            if (sync_data) {
+                int sync_rc;
+                do {
+                    errno = 0;
+                    sync_rc = fsync(fd);
+                } while (sync_rc != 0 && errno == EINTR);
+                if (sync_rc != 0 && ! mfu_copy_fsync_unsupported(errno)) {
+                    err = errno;
+                    MFU_LOG(MFU_LOG_ERR, "Failed to fsync output file `%s' (errno=%d %s)",
+                        name, err, strerror(err));
+                    rc = -1;
+                }
+            }
+
+            /* close the file, a failure here is a lost write too */
+            errno = 0;
+            if (close(fd) != 0) {
+                int close_err = errno;
+                MFU_LOG(MFU_LOG_ERR, "Failed to close output file `%s' (errno=%d %s)",
+                    name, close_err, strerror(close_err));
+                if (rc == 0) {
+                    err = close_err;
+                }
+                rc = -1;
+            }
+
+            /* the descriptor is gone either way */
+            if (mfu_file->fd == fd) {
+                mfu_file->fd = -1;
+            }
+
+            /* delete the name string */
+            mfu_free(&cache->name);
+
+            if (rc != 0) {
+                errno = err;
+            }
+        } else {
+            /* close the file and delete the name string */
+            rc = mfu_file_close(name, mfu_file);
+            if (rc != 0 && ! read_flag) {
+                int close_err = errno;
+                MFU_LOG(MFU_LOG_ERR, "Failed to close output file `%s' (errno=%d %s)",
+                    name, close_err, strerror(close_err));
+                errno = close_err;
+            }
+            mfu_free(&cache->name);
+        }
     }
 
     return rc;
@@ -2186,12 +2270,29 @@ static int mfu_copy_files(
      * to be used as input to logical OR to determine state of entire file */
     int* vals = (int*) MFU_MALLOC(list_count * sizeof(int));
 
-    /* loop over and copy data for each file section we're responsible for */
+    /* Write-back errors (ENOSPC, EDQUOT, EIO on NFS and the like) may only
+     * be reported by the close (or the fsync of the last file) in
+     * mfu_copy_close_file, after every write() of the file succeeded.
+     * The destination descriptor is cached across consecutive chunks of
+     * the same file, so such an error belongs to a "run": the chunks this
+     * rank wrote through one open descriptor. Record the run of each chunk
+     * (0 = none, nothing written) and which runs failed at close, then
+     * fail every chunk of a failed run. */
+    uint64_t* chunk_run = (uint64_t*) MFU_MALLOC(list_count * sizeof(uint64_t));
+    int* run_failed = (int*) MFU_MALLOC((list_count + 1) * sizeof(int));
+    uint64_t run_count = 0; /* last run id handed out */
+    uint64_t cur_run   = 0; /* run of the descriptor in the dst cache, 0 if none */
     uint64_t i;
+    for (i = 0; i <= list_count; i++) {
+        run_failed[i] = 0;
+    }
+
+    /* loop over and copy data for each file section we're responsible for */
     const mfu_file_chunk* p = head;
     for (i = 0; i < list_count; i++) {
          /* assume we'll succeed in copying this chunk */
          vals[i] = 0;
+         chunk_run[i] = 0;
 
         /* get name of destination file */
         char* dest = mfu_param_path_copy_dest(p->name, numpaths,
@@ -2204,6 +2305,23 @@ static int mfu_copy_files(
 
         /* add bytes to our running total */
         total_count += (uint64_t)p->length;
+
+        /* switching to another destination file ends the current run:
+         * close it here with the checked close rather than leave it to the
+         * unchecked close in mfu_copy_open_file (no fsync, like that close) */
+        if (mfu_copy_dst_cache.name != NULL && strcmp(mfu_copy_dst_cache.name, dest) != 0) {
+            if (mfu_copy_close_file(&mfu_copy_dst_cache, mfu_dst_file, 0) != 0) {
+                run_failed[cur_run] = 1;
+            }
+            cur_run = 0;
+        }
+
+        /* no descriptor cached: this chunk opens a new one, a new run */
+        if (mfu_copy_dst_cache.name == NULL) {
+            run_count++;
+            cur_run = run_count;
+        }
+        chunk_run[i] = cur_run;
 
         /* copy portion of file corresponding to this chunk,
          * and record whether copy operation succeeded */
@@ -2222,9 +2340,24 @@ static int mfu_copy_files(
         p = p->next;
     }
 
-    /* close files */
-    mfu_copy_close_file(&mfu_copy_src_cache, mfu_src_file);
-    mfu_copy_close_file(&mfu_copy_dst_cache, mfu_dst_file);
+    /* close files, the last destination file ends the last run */
+    mfu_copy_close_file(&mfu_copy_src_cache, mfu_src_file, 0);
+    if (mfu_copy_close_file(&mfu_copy_dst_cache, mfu_dst_file, 1) != 0) {
+        run_failed[cur_run] = 1;
+    }
+
+    /* fail every chunk of a run whose fsync or close failed, and remember
+     * that the failure was deferred: the file may already have its full
+     * size, so the metadata pass would give it the source mtime and the
+     * next sync would take it for an identical copy */
+    int* deferred = (int*) MFU_MALLOC(list_count * sizeof(int));
+    for (i = 0; i < list_count; i++) {
+        deferred[i] = 0;
+        if (chunk_run[i] != 0 && run_failed[chunk_run[i]]) {
+            vals[i] = 1;
+            deferred[i] = 1;
+        }
+    }
 
     /* barrier to ensure all files are closed,
      * may try to unlink bad destination files below */
@@ -2232,15 +2365,20 @@ static int mfu_copy_files(
 
     /* allocate a flag for each item in our file list */
     int* results = (int*) MFU_MALLOC(size * sizeof(int));
+    int* deferred_results = (int*) MFU_MALLOC(size * sizeof(int));
 
     /* intialize values, since not every item is represented
      * in chunk list */
     for (i = 0; i < size; i++) {
         results[i] = 0;
+        deferred_results[i] = 0;
     }
 
     /* determnie which files were copied correctly */
     mfu_file_chunk_list_lor(list, head, vals, results);
+
+    /* and which of them lost data at fsync or close (on any rank) */
+    mfu_file_chunk_list_lor(list, head, deferred, deferred_results);
 
     /* delete any destination file that failed to copy */
     for (i = 0; i < size; i++) {
@@ -2255,6 +2393,21 @@ static int mfu_copy_files(
                 if (strcmp(dest, name) != 0) {
                     MFU_LOG(MFU_LOG_ERR, "Failed to copy `%s' to `%s'", name, dest);
                     rc = -1;
+
+                    /* data lost at fsync or close: cut the file to 0 bytes so
+                     * its size differs from the source and the next sync
+                     * copies it again (files that failed otherwise are left
+                     * as they are, like upstream) */
+                    if (deferred_results[i] != 0) {
+                        if (mfu_file_truncate(dest, 0, mfu_dst_file) != 0) {
+                            int trunc_err = errno;
+                            MFU_LOG(MFU_LOG_ERR, "Failed to truncate destination file: %s (errno=%d %s)",
+                                dest, trunc_err, strerror(trunc_err));
+                        } else {
+                            MFU_LOG(MFU_LOG_WARN, "Truncated `%s' to 0 bytes after a failed write-back; the next sync copies it again",
+                                dest);
+                        }
+                    }
 #if 0
                     /* delete destination file */
                     int unlink_rc = mfu_file_unlink(dest, mfu_dst_file);
@@ -2274,9 +2427,13 @@ static int mfu_copy_files(
 
     /* free the list of success/fail for each chunk */
     mfu_free(&vals);
+    mfu_free(&deferred);
+    mfu_free(&chunk_run);
+    mfu_free(&run_failed);
 
     /* free copy flags */
     mfu_free(&results);
+    mfu_free(&deferred_results);
 
     /* free the list of file chunks */
     mfu_file_chunk_list_free(&head);
@@ -3046,7 +3203,7 @@ int mfu_flist_fill(mfu_flist list, mfu_copy_opts_t* copy_opts, mfu_file_t* mfu_f
     }
 
     /* close files */
-    mfu_copy_close_file(&mfu_copy_dst_cache, mfu_file);
+    mfu_copy_close_file(&mfu_copy_dst_cache, mfu_file, 1);
 
     /* barrier to ensure all files are closed,
      * may try to unlink bad destination files below */

@@ -393,4 +393,75 @@ if want T41; then B=$(fresh T41); mkdir -p $B/src/d $B/dst/gone; for i in 1 2 3;
   [ $RC != 0 ] && grep -q "Planned actions: copy=150 " $LOG && grep -q "Completed actions: copy=100 " $LOG && ok T41-completed-excludes-failed || { ko T41-completed-excludes-failed "rc=$RC"; grep -E "Planned|Completed" $LOG; }
 fi
 
+# ---------- dsync: close·fsync 가 늦게 알린 쓰기 오류(NFS write-behind 의 ENOSPC·EDQUOT·EIO)는 그 파일의 실패 ----------
+# shim-writeback.c: $SHIM_WB_PREFIX 로 시작하는 쓰기용 일반 파일 fd 의 fsync(fd 당 한 번)·close(실제로 닫은 뒤) 가 지정 errno 로
+# 실패하고 stderr 에 "shim-wb: <op> `<path>'" 를 남긴다. close 는 파일마다(캐시 교체·마지막), fsync 는 rank 마다 마지막 파일만
+# (파일마다 fsync 하면 작은 파일이 수십 배 느려진다 — upstream 과 같은 비용).
+# 기대: rc 1, 주입된 파일마다 "Failed to <fsync|close> output file `<dst>' (errno=N" + "Failed to copy" + WARN "Truncated ... 0 bytes"
+# 로 0 바이트, 나머지는 그대로; 다음 동기화(shim 없이)가 다시 복사해 소스와 같아진다. 수정 전(7a3189c)은 rc 0·오류 없음·원래
+# 크기 — 메타 단계가 소스 mtime 을 찍으므로 다음 실행도 크기·mtime 이 같아 다시 복사하지 않는다(조용한 영구 손상).
+wb_build() { [ -f $W/shimwb.so ] || cc -shared -fPIC -o $W/shimwb.so /work/tests/shim-writeback.c -ldl || ko T44-build "cc"; }
+ds_wb() { # np KEY=VAL... -- dsync 인자
+  local np=$1; shift; local xs=(); while [ "$1" != "--" ]; do xs+=(-x "$1"); shift; done; shift
+  LOG=$W/last.log; timeout ${TMO:-300} mpirun -np "$np" -x LD_PRELOAD=$W/shimwb.so "${xs[@]}" "$BIN/dsync" "$@" >"$LOG" 2>&1; RC=$?; [ $RC = 124 ] && echo "HANG dsync-wb $*"; }
+allsame() { local s=$1 d=$2 f; shift 2; for f in "$@"; do cmp -s "$s/$f" "$d/$f" || return 1; done; }
+t_wb() { # name var errno-name errno-num what(fsync|close) min-hits — 목적지 파일 셋(rank 2)의 fsync 또는 close 가 실패
+  local name=$1 var=$2 en=$3 num=$4 what=$5 minhit=$6 B f; B=$(fresh "$name"); mkdir -p $B/src
+  for i in 1 2 3; do head -c 300000 /dev/urandom > $B/src/f$i; done
+  ds_wb 2 SHIM_WB_PREFIX=$B/dst/ $var=$en -- $B/src $B/dst; local rc1=$RC L=$W/$name.log; cp $LOG $L
+  local hit=0 bad=""
+  for f in f1 f2 f3; do
+    if grep -q "^shim-wb: $what \`$B/dst/$f' -> errno $num$" $L; then hit=$((hit+1))
+      grep -q "ERROR: Failed to $what output file \`$B/dst/$f' (errno=$num " $L || bad="$bad $f:no-$what-line"
+      grep -q "ERROR: Failed to copy \`$B/src/$f' to \`$B/dst/$f'" $L || bad="$bad $f:no-copy-line"
+      grep -q "Truncated \`$B/dst/$f' to 0 bytes after a failed write-back; the next sync copies it again" $L || bad="$bad $f:no-truncated-line"
+      [ "$(stat -c %s $B/dst/$f)" = 0 ] || bad="$bad $f:size=$(stat -c %s $B/dst/$f)"
+    else
+      cmp -s $B/src/$f $B/dst/$f || bad="$bad $f:untouched-differs"
+    fi
+  done
+  local nc; nc=$(grep -c "ERROR: Failed to copy" $L)
+  ds 2 $B/src $B/dst
+  if [ $rc1 = 1 ] && [ $hit -ge $minhit ] && [ "$nc" = $hit ] && [ -z "$bad" ] && [ $RC = 0 ] && allsame $B/src $B/dst f1 f2 f3; then ok "$name"
+  else ko "$name" "rc1=$rc1 injected=$hit copy-lines=$nc bad=[$bad ] rc2=$RC"; grep -E "ERROR|Truncated|shim-wb" $L | head -6 | sed 's/^/      | /'; fi
+}
+if want T44; then wb_build
+  t_wb T44-close-enospc SHIM_WB_CLOSE ENOSPC 28 close 3
+  t_wb T44-close-edquot SHIM_WB_CLOSE EDQUOT 122 close 3
+  t_wb T44-fsync-enospc SHIM_WB_FSYNC ENOSPC 28 fsync 1
+  # EIO 는 fd 당 한 번만 보고된다(Linux) — mfu_fsync 처럼 EIO 에 다시 fsync 하면 두 번째가 0 을 돌려줘 오류가 사라진다
+  t_wb T44-fsync-eio-not-retried SHIM_WB_FSYNC EIO 5 fsync 1
+  # 한 rank·작은 chunk: 파일 다섯(각 4 chunk) 중 하나만 close 실패. 다섯 번 돌려 파일마다 한 번씩 고른다 — 처음 연 파일을 포함해
+  # 마지막 파일을 뺀 넷은 다음 파일로 바꿀 때(캐시 교체) 닫힌다. 그 파일만 실패·0 바이트, 나머지는 그대로.
+  B=$(fresh T44-switch); mkdir -p $B/src; for i in 1 2 3 4 5; do head -c 200000 /dev/urandom > $B/src/f$i; done; bad=""
+  for t in 1 2 3 4 5; do rm -rf $B/dst; others=$(for i in 1 2 3 4 5; do [ $i = $t ] || echo f$i; done)
+    ds_wb 1 SHIM_WB_PREFIX=$B/dst/f$t SHIM_WB_CLOSE=ENOSPC -- --chunksize 65536 $B/src $B/dst
+    { [ $RC = 1 ] && [ "$(grep -c 'ERROR: Failed to copy' $LOG)" = 1 ] && grep -q "ERROR: Failed to close output file \`$B/dst/f$t' (errno=28 " $LOG \
+      && grep -q "ERROR: Failed to copy \`$B/src/f$t' to \`$B/dst/f$t'" $LOG && [ "$(stat -c %s $B/dst/f$t)" = 0 ] && allsame $B/src $B/dst $others; } || bad="$bad f$t(rc=$RC)"
+  done
+  ds 1 --chunksize 65536 $B/src $B/dst
+  [ -z "$bad" ] && [ $RC = 0 ] && allsame $B/src $B/dst f1 f2 f3 f4 f5 && ok T44-switch-close-fails-that-file-only || { ko T44-switch-close-fails-that-file-only "bad=$bad rc2=$RC"; grep -E "ERROR|Truncated|shim-wb" $LOG | head -4; }
+  # fsync EINVAL·ENOTSUP 은 fd 가 sync 를 못 한다는 뜻일 뿐 데이터 오류가 아니다(가드 — 수정 전에도 통과한다)
+  B=$(fresh T44-einval); mkdir -p $B/src; for i in 1 2 3; do head -c 300000 /dev/urandom > $B/src/f$i; done
+  ds_wb 2 SHIM_WB_PREFIX=$B/dst/ SHIM_WB_FSYNC=EINVAL -- $B/src $B/dst
+  [ $RC = 0 ] && [ "$(grep -c "^shim-wb: fsync" $LOG)" -ge 1 ] && ! grep -q "ERROR" $LOG && ! grep -q "Truncated" $LOG && allsame $B/src $B/dst f1 f2 f3 \
+    && ok T44-fsync-einval-not-an-error || { ko T44-fsync-einval-not-an-error "rc=$RC injected=$(grep -c '^shim-wb: fsync' $LOG)"; grep -E "ERROR|shim-wb" $LOG | head -4; }
+fi
+
+# ---------- dsync: rank 여럿에 나뉜 큰 파일 — 한 rank 의 close·fsync 실패도 파일 전체의 실패(lor)·0 바이트 ----------
+# 3 MiB 를 256 KiB chunk 로(12개) 세 rank 에. close 는 rank 1(작은 파일도 함께 — 그 파일은 그대로), fsync 는 rank 2(큰 파일만 — rank 의
+# 마지막 파일이라 fsync 된다). 실패를 본 rank 가 파일 주인이 아니어도 주인 rank 가 "Failed to copy" 를 내고 0 바이트로 자른다.
+if want T45; then wb_build
+  for v in "SHIM_WB_CLOSE 1 close y" "SHIM_WB_FSYNC 2 fsync n"; do read -r var rk what withsmall <<< "$v"
+    B=$(fresh T45-$what); mkdir -p $B/src; head -c 3145728 /dev/urandom > $B/src/big; [ $withsmall = y ] && echo small > $B/src/small
+    ds_wb 3 SHIM_WB_PREFIX=$B/dst/big SHIM_WB_RANK=$rk $var=ENOSPC -- --chunksize 262144 $B/src $B/dst; rc1=$RC; L=$W/T45-$what.log; cp $LOG $L
+    sz=$(stat -c %s $B/dst/big); small_ok=y; [ $withsmall = y ] && { cmp -s $B/src/small $B/dst/small || small_ok=n; }
+    ds 3 --chunksize 262144 $B/src $B/dst
+    if [ $rc1 = 1 ] && [ "$(grep -c "ERROR: Failed to $what output file" $L)" = 1 ] && grep -q "^\[[^]]*\] \[$rk\] .*ERROR: Failed to $what output file \`$B/dst/big' (errno=28 " $L \
+       && [ "$(grep -c 'ERROR: Failed to copy' $L)" = 1 ] && grep -q "ERROR: Failed to copy \`$B/src/big' to \`$B/dst/big'" $L && [ "$sz" = 0 ] && [ $small_ok = y ] \
+       && [ $RC = 0 ] && cmp -s $B/src/big $B/dst/big; then ok "T45-multirank-$what-rank$rk"
+    else ko "T45-multirank-$what-rank$rk" "rc1=$rc1 size=$sz small=$small_ok rc2=$RC"; grep -E "ERROR|Truncated|shim-wb" $L | head -6 | sed 's/^/      | /'; fi
+  done
+fi
+
 echo "==== PASS=$PASS FAIL=$FAIL ${FAILED[*]}"
